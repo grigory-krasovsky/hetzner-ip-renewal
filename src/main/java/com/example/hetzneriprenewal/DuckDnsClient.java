@@ -27,9 +27,6 @@ public class DuckDnsClient {
     private static final Pattern HTML_TITLE = Pattern.compile("<title>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
     private static final int MAX_BODY_LENGTH = 200;
 
-    private final HttpClient httpClient = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(10))
-            .build();
     private final DuckDnsProperties properties;
 
     public DuckDnsClient(DuckDnsProperties properties) {
@@ -49,7 +46,9 @@ public class DuckDnsClient {
         for (int attempt = 1; ; attempt++) {
             String failure;
             try {
-                HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+                // Claude: клиент — значит, и соединение — новый на каждую попытку: повтор не должен уйти в зависшее соединение
+                HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+                HttpResponse<String> response = HttpDeadline.send(client, request);
                 String body = response.body().strip();
                 if ("OK".equals(body)) {
                     return;

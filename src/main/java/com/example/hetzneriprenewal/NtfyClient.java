@@ -27,14 +27,15 @@ public class NtfyClient {
 
     private static final Logger log = LoggerFactory.getLogger(NtfyClient.class);
 
+    private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
     /* Claude: ntfy по умолчанию принимает сообщение до 4 КБ, а длинное отклоняет целиком (HTTP 413) — уведомление
        теряется. 1500 символов кириллицы — около 3 КБ в UTF-8. */
     private static final int MAX_MESSAGE_LENGTH = 1500;
 
-    private final HttpClient httpClient = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(10))
-            .build();
+    /* Claude: Клиент держит соединение с ntfy и шлёт по нему все запросы, пока оно работает. Если запрос не прошёл
+       (соединение оборвалось или зависло), клиент заменяется новым — у нового своё соединение. */
+    private volatile HttpClient httpClient = newHttpClient();
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final NtfyProperties properties;
     private final String baseUrl;
@@ -62,12 +63,12 @@ public class NtfyClient {
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body)))
                     .build();
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = execute(request);
             if (response.statusCode() != 200) {
                 log.error("ntfy не принял уведомление «{}»: HTTP {} {}", title, response.statusCode(), response.body().strip());
             }
         } catch (IOException e) {
-            log.error("Не удалось отправить уведомление «{}» в ntfy: {}", title, e.getMessage());
+            log.error("Не удалось отправить уведомление «{}» в ntfy: {}", title, e.toString());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
@@ -82,7 +83,7 @@ public class NtfyClient {
                 .GET()
                 .build();
         try {
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = execute(request);
             if (response.statusCode() != 200) {
                 throw new IllegalStateException("ntfy ответил HTTP %d: %s".formatted(response.statusCode(), response.body().strip()));
             }
@@ -101,11 +102,31 @@ public class NtfyClient {
             }
             return messages;
         } catch (IOException e) {
-            throw new UncheckedIOException("ntfy недоступен: " + e.getMessage(), e);
+            throw new UncheckedIOException("ntfy недоступен: " + e, e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Опрос ntfy прерван", e);
         }
+    }
+
+    /* Claude: Повтор по новому соединению. Без него оборванное соединение стоит опроса команд, а ответ на команду,
+       который ушёл в такое соединение, теряется. Если ntfy получил уведомление, а ответ не дошёл, повтор пришлёт его
+       дважды — это лучше, чем не прислать вовсе. */
+    private HttpResponse<String> execute(HttpRequest request) throws IOException, InterruptedException {
+        try {
+            return HttpDeadline.send(httpClient, request);
+        } catch (IOException e) {
+            httpClient = newHttpClient();
+            HttpResponse<String> response = HttpDeadline.send(httpClient, request);
+            log.info("Соединение с ntfy оборвалось ({}), повтор по новому соединению прошёл", e.toString());
+            return response;
+        }
+    }
+
+    private static HttpClient newHttpClient() {
+        return HttpClient.newBuilder()
+                .connectTimeout(CONNECT_TIMEOUT)
+                .build();
     }
 
     private Map<String, Object> action(Command command) {

@@ -24,7 +24,9 @@ public class CommandPoller {
 
     // Claude: после запуска берутся только команды, отправленные позже него, дальше — после последней полученной
     private String since = String.valueOf(Instant.now().getEpochSecond());
-    private boolean failing;
+    // Claude: с какого момента ntfy не отвечает и сколько опросов подряд не прошло — чтобы в логе была длительность сбоя
+    private Instant failingSince;
+    private int failedPolls;
 
     public CommandPoller(NtfyClient ntfy, IpMonitor monitor) {
         this.ntfy = ntfy;
@@ -37,15 +39,19 @@ public class CommandPoller {
         try {
             messages = ntfy.pollCommands(since);
         } catch (RuntimeException e) {
-            if (!failing) {
+            if (failingSince == null) {
                 log.warn("Не удаётся получить команды из ntfy: {}", e.getMessage());
-                failing = true;
+                failingSince = Instant.now();
             }
+            failedPolls++;
             return;
         }
-        if (failing) {
-            log.info("Связь с ntfy восстановлена");
-            failing = false;
+        if (failingSince != null) {
+            Duration outage = Duration.between(failingSince, Instant.now());
+            log.info("Связь с ntfy восстановлена: её не было {}, не прошло опросов: {}",
+                    outage.toMinutes() > 0 ? outage.toMinutes() + " мин" : outage.toSeconds() + " с", failedPolls);
+            failingSince = null;
+            failedPolls = 0;
         }
         for (NtfyClient.Message message : messages) {
             since = message.id();

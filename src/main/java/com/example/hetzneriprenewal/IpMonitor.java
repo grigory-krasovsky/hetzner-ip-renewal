@@ -47,6 +47,11 @@ public class IpMonitor {
     private String lastRotation;
     // Claude: смена IP не удалась — сервер мог остаться выключенным, и его нужно включить
     private boolean powerOnPending;
+    // Claude: IP, который поставила смена и который ещё не ответил; null — проверять нечего
+    private String pendingIp;
+    private Instant pendingIpDeadline;
+    // Claude: сколько раз подряд бот сразу менял новый IP, потому что тот не ответил
+    private int deadNewIps;
 
     public IpMonitor(HetznerService hetzner, CascadeClient cascade, DuckDnsClient duckDns, NtfyClient ntfy,
                      SpareIpKeeper spare, RenewalProperties properties) {
@@ -81,6 +86,7 @@ public class IpMonitor {
 
         lastCheckAt = Instant.now();
         if (isReachable(ip, properties.probePort())) {
+            deadNewIps = 0;
             if (outageStartedAt != null) {
                 log.info("IP {} снова доступен", ip);
                 if (outageAlerted) {
@@ -108,6 +114,47 @@ public class IpMonitor {
         }
     }
 
+    /* Claude: Проверяет IP, который только что поставила смена. Он тоже может оказаться заблокирован — тогда бот
+       меняет его, как только истечёт renewal.new-ip-timeout, а не ждёт обычного порога недоступности. Если сразу
+       пришлось сменить renewal.new-ip-retries IP подряд, дело, скорее всего, не в блокировке: бот предупреждает
+       и дальше меняет IP только по обычному порогу. */
+    @Scheduled(fixedDelayString = "${renewal.new-ip-probe-interval}")
+    public synchronized void verifyNewIp() {
+        if (pendingIp == null) {
+            return;
+        }
+        if (isReachable(pendingIp, properties.probePort())) {
+            log.info("Новый IP {} отвечает", pendingIp);
+            pendingIp = null;
+            deadNewIps = 0;
+            resetOutage();
+            return;
+        }
+        if (Instant.now().isBefore(pendingIpDeadline)) {
+            return;
+        }
+        String ip = pendingIp;
+        pendingIp = null;
+        long timeout = properties.newIpTimeout().toMinutes();
+        // Claude: сервер не работает, нет связи с Hetzner API или IP сменили вручную — тогда недоступность ничего не говорит о блокировке
+        if (!ip.equals(currentIp())) {
+            log.warn("Новый IP {} не ответил за {} мин, но это уже не текущий IP работающего сервера — не меняю", ip, timeout);
+            return;
+        }
+        if (deadNewIps >= properties.newIpRetries()) {
+            log.warn("Новый IP {} не ответил за {} мин, а это уже {}-я смена подряд — сразу больше не меняю", ip, timeout, deadNewIps + 1);
+            ntfy.send(Priority.HIGH, "Новые IP не отвечают",
+                    ("Сменил IP %d раз подряд, но ни один новый IP не ответил за %d мин, последний — %s. Похоже, дело не "
+                            + "в блокировке IP: проверьте сервер в консоли Hetzner. Дальше сменю IP, только если он будет недоступен %d мин.")
+                            .formatted(deadNewIps + 1, timeout, ip, properties.outageThreshold().toMinutes()),
+                    Command.ROTATE, Command.STATUS);
+            return;
+        }
+        deadNewIps++;
+        resetOutage();
+        rotate(ip, "Новый IP %s не ответил за %d мин после смены — похоже, тоже заблокирован".formatted(ip, timeout));
+    }
+
     public synchronized void sendStatus() {
         if (!paused) {
             check();
@@ -123,12 +170,15 @@ public class IpMonitor {
             return;
         }
         resetOutage();
+        // Claude: команда пользователя начинает счёт повторных смен заново
+        deadNewIps = 0;
         rotate(ip, "Смена IP %s по команде".formatted(ip));
     }
 
     public synchronized void pause() {
         paused = true;
         resetOutage();
+        pendingIp = null;
         log.info("Мониторинг на паузе");
         ntfy.send(Priority.DEFAULT, "Мониторинг на паузе",
                 "IP не проверяется и не меняется автоматически, команда «сменить» работает. "
@@ -196,6 +246,7 @@ public class IpMonitor {
 
     private void rotate(String oldIp, String reason) {
         log.warn("{} — меняю IP", reason);
+        pendingIp = null;
         String spareIp = spare.spareIp();
         ntfy.send(Priority.HIGH, "Меняю IP", spareIp != null
                 ? "%s. Переключаю на запасной IP %s, сервер будет недоступен около минуты.".formatted(reason, spareIp)
@@ -224,9 +275,18 @@ public class IpMonitor {
         dnsTarget.sync(newIp);
         String rejected = rotation.rejectedIps().isEmpty() ? ""
                 : "\nHetzner выдавал уже заблокированные IP, их не взял: " + String.join(", ", rotation.rejectedIps());
-        ntfy.send(Priority.HIGH, "IP сменён", "%s → %s%s\nКаскад: %s\nDuckDNS: %s%s\nПодбираю новый запасной IP."
+        // Claude: на паузе IP не меняется автоматически, поэтому и новый не проверяется
+        String verification = "";
+        if (!paused) {
+            pendingIp = newIp;
+            pendingIpDeadline = Instant.now().plus(properties.newIpTimeout());
+            if (deadNewIps < properties.newIpRetries()) {
+                verification = "\nЕсли он не ответит за %d мин, сменю снова.".formatted(properties.newIpTimeout().toMinutes());
+            }
+        }
+        ntfy.send(Priority.HIGH, "IP сменён", "%s → %s%s\nКаскад: %s\nDuckDNS: %s%s%s\nПодбираю новый запасной IP."
                 .formatted(oldIp, newIp, rotation.fromSpare() ? " (запасной)" : "", cascadeState(newIp),
-                        dnsTarget.pointsTo(newIp) ? "обновлён" : "не обновлён", rejected));
+                        dnsTarget.pointsTo(newIp) ? "обновлён" : "не обновлён", rejected, verification));
     }
 
     // Claude: на смену IP не влияет: если сервер доступен напрямую, а через каскад нет, сломан проброс на VPS
@@ -267,6 +327,9 @@ public class IpMonitor {
         } else {
             lines.add("Проверка %s: не отвечает с %s, смена около %s"
                     .formatted(TIME.format(lastCheckAt), TIME.format(outageStartedAt), TIME.format(rotationDue())));
+        }
+        if (pendingIp != null) {
+            lines.add("Новый IP %s ещё не ответил, если не ответит до %s — сменю снова".formatted(pendingIp, TIME.format(pendingIpDeadline)));
         }
         lines.add("Запасной IP: " + spare.state());
         lines.add("Последняя смена IP: " + (lastRotation == null ? "с запуска бота не было" : lastRotation));

@@ -14,9 +14,12 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
@@ -30,12 +33,22 @@ public class HetznerService {
     private static final Duration ACTION_REPEAT_INTERVAL = Duration.ofMinutes(1);
     private static final Duration STEP_TIMEOUT = Duration.ofMinutes(5);
     private static final DateTimeFormatter IP_NAME_SUFFIX = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
+    // Claude: метка запасных IP бота: по ней бот находит их и после перезапуска, а другие IP проекта не трогает
+    private static final String SPARE_LABEL_KEY = "hetzner-ip-renewal";
+    private static final String SPARE_LABEL_VALUE = "spare";
+    /* Claude: Список IP запрашивается страницами по 10 — это несколько килобайт на ответ. Соединение с Hetzner
+       замораживается, как только по нему прошло около 16 КБ (см. HetznerApi), а при подборе запасных IP бывает 20. */
+    private static final int PAGE_SIZE = 10;
 
     private final HetznerApi api;
     private final BlockedIps blockedIps;
     private final long serverId;
     private final Duration shutdownTimeout;
     private final int maxIpAttempts;
+    /* Claude: Смена IP и подбор запасного идут в разных потоках. Подбор не должен создавать и удалять IP, пока смена
+       отвязывает и привязывает IP сервера. Блокировка честная: смена, которая её ждёт, получает её после текущего
+       шага подбора, а не после всего подбора. */
+    private final ReentrantLock ipLock = new ReentrantLock(true);
 
     public HetznerService(HetznerApi api, BlockedIps blockedIps, HetznerProperties hetzner, RenewalProperties renewal) {
         this.api = api;
@@ -49,11 +62,21 @@ public class HetznerService {
         return ServerInfo.from(api.get("servers/" + serverId).path("server"));
     }
 
-    /* Claude: Меняет основной IPv4 сервера. Новый IP создаётся сразу привязанным к выключенному серверу, как при
-       смене вручную. Старый IP попадает в список заблокированных: удалённый IP Hetzner возвращает в пул и может
-       выдать снова. Каждый шаг ждёт завершения действия Hetzner и проверяет состояние сервера или IP: ответ
-       на запрос может потеряться в сети. */
+    /* Claude: Меняет основной IPv4 сервера. Если есть запасной IP, к выключенному серверу привязывается он, и сервер
+       выключен около минуты. Если запасного нет или он не привязался, новый IP подбирается, пока сервер выключен,
+       как при смене вручную, — это несколько минут. Старый IP попадает в список заблокированных: удалённый IP
+       Hetzner возвращает в пул и может выдать снова. Каждый шаг ждёт завершения действия Hetzner и проверяет
+       состояние сервера или IP: ответ на запрос может потеряться в сети. */
     public Rotation rotateIp() {
+        ipLock.lock();
+        try {
+            return rotateLocked();
+        } finally {
+            ipLock.unlock();
+        }
+    }
+
+    private Rotation rotateLocked() {
         ServerInfo server = getServer();
         if (server.ipv4Id() == null) {
             throw new IllegalStateException("У сервера нет основного IPv4");
@@ -61,7 +84,8 @@ public class HetznerService {
         long oldIpId = server.ipv4Id();
         String oldIp = server.ipv4();
         blockedIps.add(oldIp);
-        boolean autoDelete = api.get("primary_ips/" + oldIpId).path("primary_ip").path("auto_delete").asBoolean();
+        boolean autoDelete = autoDelete(oldIpId);
+        Optional<PrimaryIp> spare = findSpare();
 
         Rotation rotation;
         try {
@@ -69,7 +93,8 @@ public class HetznerService {
             log.info("Отвязываю старый IP {}", oldIp);
             require("Отвязка старого IP", () -> !isAssigned(oldIpId),
                     () -> api.post("primary_ips/%d/actions/unassign".formatted(oldIpId), null));
-            rotation = createFreshIp(server.name(), autoDelete, oldIpId, oldIp);
+            rotation = spare.flatMap(this::assignSpare)
+                    .orElseGet(() -> createFreshIp(server.name(), autoDelete, oldIpId, oldIp));
         } catch (RuntimeException e) {
             try {
                 powerOn();
@@ -85,6 +110,29 @@ public class HetznerService {
             throw new IllegalStateException("IP сменён на %s, но сервер не включился: %s".formatted(rotation.ip(), e.getMessage()), e);
         }
         return rotation;
+    }
+
+    /* Claude: Держит запасной IP — непривязанный IPv4 с меткой бота в локации сервера, которого нет в списке
+       заблокированных. Если такого нет, создаёт IP, пока Hetzner не выдаст свежий; сервер при этом работает.
+       Отклонённые IP до конца подбора остаются непривязанными с той же меткой, иначе Hetzner сразу выдал бы их
+       снова; по метке они находятся и после перезапуска бота. Блокировка берётся на каждый шаг отдельно, чтобы
+       смена IP ждала один шаг, а не весь подбор. Возвращает адрес запасного IP. */
+    public String ensureSpare() {
+        SpareTemplate template = null;
+        for (int attempt = 0; ; attempt++) {
+            ipLock.lock();
+            try {
+                if (template == null) {
+                    template = spareTemplate();
+                }
+                Optional<String> spare = spareStep(template, attempt);
+                if (spare.isPresent()) {
+                    return spare.get();
+                }
+            } finally {
+                ipLock.unlock();
+            }
+        }
     }
 
     public void powerOn() {
@@ -104,6 +152,105 @@ public class HetznerService {
                 () -> api.post("servers/%d/actions/poweroff".formatted(serverId), null));
     }
 
+    // Claude: ошибка здесь смену не останавливает: без запасного IP она подберёт новый, как раньше
+    private Optional<PrimaryIp> findSpare() {
+        try {
+            Optional<PrimaryIp> spare = unassignedSpares().stream().filter(ip -> !blockedIps.contains(ip.ip())).findFirst();
+            if (spare.isEmpty()) {
+                log.warn("Запасного IP нет — подберу новый, пока сервер выключен");
+            }
+            return spare;
+        } catch (RuntimeException e) {
+            log.warn("Не удалось найти запасной IP ({}) — подберу новый, пока сервер выключен", e.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    // Claude: пустой результат — запасной IP не привязался, и смена подбирает новый IP, пока сервер выключен
+    private Optional<Rotation> assignSpare(PrimaryIp spare) {
+        log.info("Привязываю запасной IP {}", spare.ip());
+        try {
+            require("Привязка запасного IP " + spare.ip(), () -> Objects.equals(getServer().ipv4Id(), spare.id()),
+                    () -> assign(spare.id()));
+        } catch (RuntimeException e) {
+            log.error("Не удалось привязать запасной IP {} ({}) — подбираю новый", spare.ip(), e.getMessage());
+            return Optional.empty();
+        }
+        log.info("Привязан запасной IP {}", spare.ip());
+        return Optional.of(new Rotation(spare.ip(), List.of(), true));
+    }
+
+    /* Claude: Один шаг подбора запасного IP. Если свежий запасной уже есть, удаляет отклонённые и возвращает его,
+       иначе создаёт ещё один IP. Пустой результат: Hetzner выдал заблокированный IP, нужен следующий шаг. */
+    private Optional<String> spareStep(SpareTemplate template, int attempt) {
+        List<PrimaryIp> spares = unassignedSpares();
+        List<PrimaryIp> rejected = spares.stream().filter(ip -> blockedIps.contains(ip.ip())).toList();
+        Optional<String> spare = spares.stream().map(PrimaryIp::ip).filter(ip -> !blockedIps.contains(ip)).findFirst();
+        try {
+            if (spare.isEmpty()) {
+                // Claude: отклонённые считаются и по списку: после перезапуска бота подбор продолжается с ними
+                if (attempt >= maxIpAttempts || rejected.size() >= maxIpAttempts) {
+                    throw new IllegalStateException("Hetzner %d раз подряд выдал IP, от которых бот уже уходил: %s"
+                            .formatted(rejected.size(), String.join(", ", rejected.stream().map(PrimaryIp::ip).toList())));
+                }
+                // Claude: имя IP уникально в проекте, а попытки могут уложиться в одну секунду
+                PrimaryIp created = createSpare(attempt == 0 ? template.name() : template.name() + "-" + (attempt + 1), template);
+                if (blockedIps.contains(created.ip())) {
+                    log.warn("Hetzner выдал IP {}, от которого бот уже уходил, — держу его и прошу другой запасной", created.ip());
+                    return Optional.empty();
+                }
+                log.info("Подобран запасной IP {}", created.ip());
+                spare = Optional.of(created.ip());
+            }
+        } catch (RuntimeException e) {
+            // Claude: при ошибке отклонённые тоже удаляются — иначе они копились бы и упёрлись в лимит IP проекта
+            rejected.forEach(ip -> deleteIp(ip.id(), ip.ip()));
+            throw e;
+        }
+        rejected.forEach(ip -> deleteIp(ip.id(), ip.ip()));
+        return spare;
+    }
+
+    private SpareTemplate spareTemplate() {
+        ServerInfo server = getServer();
+        if (server.location() == null) {
+            throw new IllegalStateException("Hetzner не сообщил локацию сервера — не знаю, где создавать запасной IP");
+        }
+        // Claude: auto_delete как у текущего IP: после смены запасной станет основным
+        boolean autoDelete = server.ipv4Id() != null && autoDelete(server.ipv4Id());
+        return new SpareTemplate(server.name() + "-spare-" + LocalDateTime.now().format(IP_NAME_SUFFIX), server.location(), autoDelete);
+    }
+
+    private PrimaryIp createSpare(String name, SpareTemplate template) {
+        JsonNode created = create(name, Map.of(
+                "location", template.location(),
+                "auto_delete", template.autoDelete(),
+                "labels", Map.of(SPARE_LABEL_KEY, SPARE_LABEL_VALUE)));
+        return new PrimaryIp(created.path("id").asLong(), created.path("ip").asText());
+    }
+
+    /* Claude: Непривязанные IPv4 с меткой бота. Метка и тип проверяются и здесь: если Hetzner не применит фильтр,
+       запасным нельзя счесть чужой IP проекта — а их тут есть. Привязанный IP с меткой — это текущий IP сервера,
+       взятый из запасных. */
+    private List<PrimaryIp> unassignedSpares() {
+        String selector = URLEncoder.encode(SPARE_LABEL_KEY + "=" + SPARE_LABEL_VALUE, StandardCharsets.UTF_8);
+        List<PrimaryIp> spares = new ArrayList<>();
+        for (int page = 1; page > 0; ) {
+            JsonNode response = api.get("primary_ips?label_selector=%s&per_page=%d&page=%d".formatted(selector, PAGE_SIZE, page));
+            for (JsonNode ip : response.path("primary_ips")) {
+                if ("ipv4".equals(ip.path("type").asText())
+                        && SPARE_LABEL_VALUE.equals(ip.path("labels").path(SPARE_LABEL_KEY).asText())
+                        && !ip.hasNonNull("assignee_id")) {
+                    spares.add(new PrimaryIp(ip.path("id").asLong(), ip.path("ip").asText()));
+                }
+            }
+            // Claude: next_page — null на последней странице; проверка «больше текущей» не даст зациклиться
+            int next = response.path("meta").path("pagination").path("next_page").asInt(0);
+            page = next > page ? next : 0;
+        }
+        return spares;
+    }
+
     /* Claude: Создаёт привязанный IP, пока Hetzner не выдаст такой, которого нет в списке заблокированных.
        Отклонённый IP отвязывается, но не удаляется до конца смены: иначе Hetzner сразу выдал бы его снова.
        В конце, удачном или нет, отклонённые IP удаляются. */
@@ -114,14 +261,14 @@ public class HetznerService {
             for (int attempt = 1; ; attempt++) {
                 // Claude: имя IP уникально в проекте, а попытки могут уложиться в одну секунду
                 String name = attempt == 1 ? baseName : baseName + "-" + attempt;
-                JsonNode created = create(name, autoDelete);
+                JsonNode created = create(name, Map.of("assignee_id", serverId, "auto_delete", autoDelete));
                 long id = created.path("id").asLong();
                 String ip = created.path("ip").asText();
                 // Claude: привязывает IP само создание, здесь только проверка
                 require("Привязка нового IP", () -> Objects.equals(getServer().ipv4Id(), id), MissingNode::getInstance);
                 if (!blockedIps.contains(ip)) {
                     log.info("Создан и привязан новый IP {}", ip);
-                    return new Rotation(ip, rejected.stream().map(PrimaryIp::ip).toList());
+                    return new Rotation(ip, rejected.stream().map(PrimaryIp::ip).toList(), false);
                 }
                 log.warn("Hetzner выдал IP {}, от которого бот уже уходил, — отвязываю и прошу другой", ip);
                 require("Отвязка заблокированного IP " + ip, () -> !isAssigned(id),
@@ -136,9 +283,7 @@ public class HetznerService {
         } catch (RuntimeException e) {
             log.error("Не удалось создать и привязать новый IP ({}), привязываю обратно старый {}", e.getMessage(), oldIp);
             try {
-                require("Привязка старого IP", () -> Objects.equals(getServer().ipv4Id(), oldIpId),
-                        () -> api.post("primary_ips/%d/actions/assign".formatted(oldIpId),
-                                Map.of("assignee_id", serverId, "assignee_type", "server")));
+                require("Привязка старого IP", () -> Objects.equals(getServer().ipv4Id(), oldIpId), () -> assign(oldIpId));
             } catch (RuntimeException assignError) {
                 e.addSuppressed(assignError);
             }
@@ -148,14 +293,13 @@ public class HetznerService {
         }
     }
 
-    // Claude: если ответ на создание потерялся в сети, IP мог всё же создаться — тогда он находится по имени
-    private JsonNode create(String name, boolean autoDelete) {
-        Map<String, Object> request = Map.of(
-                "name", name,
-                "type", "ipv4",
-                "assignee_type", "server",
-                "assignee_id", serverId,
-                "auto_delete", autoDelete);
+    /* Claude: Создаёт IPv4: с assignee_id — сразу привязанный к серверу, с location — непривязанный.
+       Если ответ на создание потерялся в сети, IP мог всё же создаться — тогда он находится по имени. */
+    private JsonNode create(String name, Map<String, Object> fields) {
+        Map<String, Object> request = new HashMap<>(fields);
+        request.put("name", name);
+        request.put("type", "ipv4");
+        request.put("assignee_type", "server");
         JsonNode response;
         try {
             response = api.post("primary_ips", request);
@@ -189,6 +333,15 @@ public class HetznerService {
             }
         }
         log.info("IP {} удалён", ip);
+    }
+
+    // Claude: Hetzner привязывает IP только к выключенному серверу
+    private JsonNode assign(long ipId) {
+        return api.post("primary_ips/%d/actions/assign".formatted(ipId), Map.of("assignee_id", serverId, "assignee_type", "server"));
+    }
+
+    private boolean autoDelete(long ipId) {
+        return api.get("primary_ips/" + ipId).path("primary_ip").path("auto_delete").asBoolean();
     }
 
     private boolean isOff() {
@@ -267,8 +420,9 @@ public class HetznerService {
         }
     }
 
-    // Claude: rejectedIps — IP, которые Hetzner выдал во время смены, но они уже были заблокированы
-    public record Rotation(String ip, List<String> rejectedIps) {
+    /* Claude: rejectedIps — IP, которые Hetzner выдал во время смены, но они уже были заблокированы;
+       fromSpare — привязан запасной IP, подобранный заранее */
+    public record Rotation(String ip, List<String> rejectedIps, boolean fromSpare) {
 
     }
 
@@ -276,7 +430,12 @@ public class HetznerService {
 
     }
 
-    public record ServerInfo(String name, String status, Long ipv4Id, String ipv4) {
+    private record SpareTemplate(String name, String location, boolean autoDelete) {
+
+    }
+
+    // Claude: location — имя локации (nbg1): в ней создаётся запасной IP, к серверу из другой локации он не привяжется
+    public record ServerInfo(String name, String status, String location, Long ipv4Id, String ipv4) {
 
         private static ServerInfo from(JsonNode server) {
             JsonNode ipv4 = server.path("public_net").path("ipv4");
@@ -284,6 +443,7 @@ public class HetznerService {
             return new ServerInfo(
                     server.path("name").asText(),
                     server.path("status").asText(),
+                    server.path("location").path("name").asText(null),
                     hasIpv4 ? ipv4.path("id").asLong() : null,
                     hasIpv4 ? ipv4.path("ip").asText() : null);
         }

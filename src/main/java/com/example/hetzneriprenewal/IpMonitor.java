@@ -24,11 +24,12 @@ public class IpMonitor {
 
     private static final Logger log = LoggerFactory.getLogger(IpMonitor.class);
 
-    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("dd.MM HH:mm").withZone(ZoneId.systemDefault());
+    static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("dd.MM HH:mm").withZone(ZoneId.systemDefault());
 
     private final HetznerService hetzner;
     private final CascadeClient cascade;
     private final NtfyClient ntfy;
+    private final SpareIpKeeper spare;
     private final RenewalProperties properties;
     private final Target cascadeTarget;
     private final Target dnsTarget;
@@ -48,10 +49,11 @@ public class IpMonitor {
     private boolean powerOnPending;
 
     public IpMonitor(HetznerService hetzner, CascadeClient cascade, DuckDnsClient duckDns, NtfyClient ntfy,
-                     RenewalProperties properties) {
+                     SpareIpKeeper spare, RenewalProperties properties) {
         this.hetzner = hetzner;
         this.cascade = cascade;
         this.ntfy = ntfy;
+        this.spare = spare;
         this.properties = properties;
         this.cascadeTarget = new Target("Каскад", ip -> log.info("Каскад: {}", cascade.setTarget(ip)));
         this.dnsTarget = new Target("DuckDNS " + duckDns.domains(), duckDns::update);
@@ -194,11 +196,15 @@ public class IpMonitor {
 
     private void rotate(String oldIp, String reason) {
         log.warn("{} — меняю IP", reason);
-        ntfy.send(Priority.HIGH, "Меняю IP", reason + ". Сервер будет недоступен несколько минут.");
+        String spareIp = spare.spareIp();
+        ntfy.send(Priority.HIGH, "Меняю IP", spareIp != null
+                ? "%s. Переключаю на запасной IP %s, сервер будет недоступен около минуты.".formatted(reason, spareIp)
+                : reason + ". Запасной IP не готов — сервер может быть недоступен несколько минут.");
         Rotation rotation;
         try {
             rotation = hetzner.rotateIp();
         } catch (RuntimeException e) {
+            spare.recheck();
             log.error("Не удалось сменить IP", e);
             powerOnPending = true;
             lastRotation = "%s, не удалась: %s".formatted(TIME.format(Instant.now()), e.getMessage());
@@ -208,16 +214,19 @@ public class IpMonitor {
                     Command.ROTATE, Command.STATUS);
             return;
         }
+        // Claude: запасной IP забран — подбор нового начнётся при следующем запуске SpareIpKeeper, VPN уже работает
+        spare.recheck();
         String newIp = rotation.ip();
-        log.info("IP сервера сменён: {} → {}", oldIp, newIp);
+        log.info("IP сервера сменён: {} → {}{}", oldIp, newIp, rotation.fromSpare() ? " (запасной)" : "");
         serverIp = newIp;
-        lastRotation = "%s, %s → %s".formatted(TIME.format(Instant.now()), oldIp, newIp);
+        lastRotation = "%s, %s → %s%s".formatted(TIME.format(Instant.now()), oldIp, newIp, rotation.fromSpare() ? " (запасной)" : "");
         cascadeTarget.sync(newIp);
         dnsTarget.sync(newIp);
         String rejected = rotation.rejectedIps().isEmpty() ? ""
                 : "\nHetzner выдавал уже заблокированные IP, их не взял: " + String.join(", ", rotation.rejectedIps());
-        ntfy.send(Priority.HIGH, "IP сменён", "%s → %s\nКаскад: %s\nDuckDNS: %s%s"
-                .formatted(oldIp, newIp, cascadeState(newIp), dnsTarget.pointsTo(newIp) ? "обновлён" : "не обновлён", rejected));
+        ntfy.send(Priority.HIGH, "IP сменён", "%s → %s%s\nКаскад: %s\nDuckDNS: %s%s\nПодбираю новый запасной IP."
+                .formatted(oldIp, newIp, rotation.fromSpare() ? " (запасной)" : "", cascadeState(newIp),
+                        dnsTarget.pointsTo(newIp) ? "обновлён" : "не обновлён", rejected));
     }
 
     // Claude: на смену IP не влияет: если сервер доступен напрямую, а через каскад нет, сломан проброс на VPS
@@ -259,6 +268,7 @@ public class IpMonitor {
             lines.add("Проверка %s: не отвечает с %s, смена около %s"
                     .formatted(TIME.format(lastCheckAt), TIME.format(outageStartedAt), TIME.format(rotationDue())));
         }
+        lines.add("Запасной IP: " + spare.state());
         lines.add("Последняя смена IP: " + (lastRotation == null ? "с запуска бота не было" : lastRotation));
         return String.join("\n", lines);
     }

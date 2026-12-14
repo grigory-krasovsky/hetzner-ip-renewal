@@ -14,7 +14,8 @@ public record RenewalProperties(
         Duration shutdownTimeout,
         String blockedIpsFile,
         Duration blockedIpRetention,
-        int maxIpAttempts
+        int maxIpAttempts,
+        Duration spareRetryInterval
 ) {
 
 }

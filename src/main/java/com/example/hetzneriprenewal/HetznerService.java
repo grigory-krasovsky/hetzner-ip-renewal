@@ -39,9 +39,12 @@ public class HetznerService {
     /* Claude: Список IP запрашивается страницами по 10 — это несколько килобайт на ответ. Соединение с Hetzner
        замораживается, как только по нему прошло около 16 КБ (см. HetznerApi), а при подборе запасных IP бывает 20. */
     private static final int PAGE_SIZE = 10;
+    // Claude: код ошибки Hetzner (HTTP 403), когда в проекте больше нельзя создать IP
+    private static final String LIMIT_EXCEEDED = "resource_limit_exceeded";
 
     private final HetznerApi api;
     private final BlockedIps blockedIps;
+    private final IpJournal journal;
     private final long serverId;
     private final Duration shutdownTimeout;
     private final int maxIpAttempts;
@@ -50,9 +53,10 @@ public class HetznerService {
        шага подбора, а не после всего подбора. */
     private final ReentrantLock ipLock = new ReentrantLock(true);
 
-    public HetznerService(HetznerApi api, BlockedIps blockedIps, HetznerProperties hetzner, RenewalProperties renewal) {
+    public HetznerService(HetznerApi api, BlockedIps blockedIps, IpJournal journal, HetznerProperties hetzner, RenewalProperties renewal) {
         this.api = api;
         this.blockedIps = blockedIps;
+        this.journal = journal;
         this.serverId = hetzner.serverId();
         this.shutdownTimeout = renewal.shutdownTimeout();
         this.maxIpAttempts = renewal.maxIpAttempts();
@@ -103,7 +107,7 @@ public class HetznerService {
             }
             throw e;
         }
-        deleteIp(oldIpId, oldIp);
+        deleteIp(oldIpId, oldIp, "старый IP сервера");
         try {
             powerOn();
         } catch (RuntimeException e) {
@@ -112,26 +116,31 @@ public class HetznerService {
         return rotation;
     }
 
-    /* Claude: Держит запасной IP — непривязанный IPv4 с меткой бота в локации сервера, которого нет в списке
-       заблокированных. Если такого нет, создаёт IP, пока Hetzner не выдаст свежий; сервер при этом работает.
-       Отклонённые IP до конца подбора остаются непривязанными с той же меткой, иначе Hetzner сразу выдал бы их
-       снова; по метке они находятся и после перезапуска бота. Блокировка берётся на каждый шаг отдельно, чтобы
-       смена IP ждала один шаг, а не весь подбор. Возвращает адрес запасного IP. */
-    public String ensureSpare() {
-        SpareTemplate template = null;
-        for (int attempt = 0; ; attempt++) {
-            ipLock.lock();
-            try {
-                if (template == null) {
-                    template = spareTemplate();
+    /* Claude: Держит запасные IP — непривязанные IPv4 с меткой бота в локации сервера, которых нет в списке
+       заблокированных. Пока есть хоть один, новые не подбираются. Когда запасных нет, бот создаёт IP, пока не наберёт
+       count свежих, — так подбор идёт раз в count смен. Hetzner сначала выдаёт IP из резерва — те, что проект уже
+       держал, — и каждый подбор, удаляя их заново, похоже, продлевает им жизнь в резерве (см. IpJournal); редкие
+       подборы дают им из него выпасть. Сервер при подборе работает. Отклонённые IP до конца подбора остаются
+       непривязанными с той же меткой: иначе Hetzner сразу выдал бы их снова, а так после первого свежего IP выдаёт
+       только свежие. По метке они находятся и после перезапуска бота. Если Hetzner упирается в лимит IP проекта,
+       подбор заканчивается с теми запасными, что уже есть. Блокировка берётся на каждый шаг отдельно, чтобы смена IP
+       ждала один шаг, а не весь подбор. Возвращает адреса запасных IP. */
+    public List<String> ensureSpares(int count) {
+        SparePick pick = new SparePick(count);
+        try {
+            while (true) {
+                ipLock.lock();
+                try {
+                    Optional<List<String>> spares = pick.step();
+                    if (spares.isPresent()) {
+                        return spares.get();
+                    }
+                } finally {
+                    ipLock.unlock();
                 }
-                Optional<String> spare = spareStep(template, attempt);
-                if (spare.isPresent()) {
-                    return spare.get();
-                }
-            } finally {
-                ipLock.unlock();
             }
+        } finally {
+            pick.finish();
         }
     }
 
@@ -177,37 +186,100 @@ public class HetznerService {
             return Optional.empty();
         }
         log.info("Привязан запасной IP {}", spare.ip());
+        journal.assigned(spare.ip());
         return Optional.of(new Rotation(spare.ip(), List.of(), true));
     }
 
-    /* Claude: Один шаг подбора запасного IP. Если свежий запасной уже есть, удаляет отклонённые и возвращает его,
-       иначе создаёт ещё один IP. Пустой результат: Hetzner выдал заблокированный IP, нужен следующий шаг. */
-    private Optional<String> spareStep(SpareTemplate template, int attempt) {
-        List<PrimaryIp> spares = unassignedSpares();
-        List<PrimaryIp> rejected = spares.stream().filter(ip -> blockedIps.contains(ip.ip())).toList();
-        Optional<String> spare = spares.stream().map(PrimaryIp::ip).filter(ip -> !blockedIps.contains(ip)).findFirst();
-        try {
-            if (spare.isEmpty()) {
-                // Claude: отклонённые считаются и по списку: после перезапуска бота подбор продолжается с ними
-                if (attempt >= maxIpAttempts || rejected.size() >= maxIpAttempts) {
+    /* Claude: Состояние одного подбора запасных IP между шагами. Каждый шаг заново читает список IP с меткой бота:
+       между шагами смена IP могла забрать запасной, а после перезапуска бота подбор продолжается с тем, что есть. */
+    private final class SparePick {
+
+        private final int count;
+        private int created;
+        private SpareTemplate template;
+        private IpJournal.Walk walk;
+        // Claude: false — первый шаг: если хоть один запасной уже есть, подбирать не нужно
+        private boolean refilling;
+
+        private SparePick(int count) {
+            this.count = count;
+        }
+
+        /* Claude: Один шаг. Если запасных хватает, удаляет отклонённые и возвращает запасные, иначе создаёт ещё один
+           IP. Пустой результат — нужен следующий шаг. */
+        private Optional<List<String>> step() {
+            List<PrimaryIp> spares = unassignedSpares();
+            List<PrimaryIp> rejected = spares.stream().filter(ip -> blockedIps.contains(ip.ip())).toList();
+            List<String> fresh = spares.stream().map(PrimaryIp::ip).filter(ip -> !blockedIps.contains(ip)).toList();
+            Optional<List<String>> result;
+            try {
+                result = decide(rejected, fresh);
+            } catch (RuntimeException e) {
+                // Claude: при ошибке отклонённые тоже удаляются — иначе они копились бы и упёрлись в лимит IP проекта
+                deleteRejected(rejected);
+                throw e;
+            }
+            if (result.isPresent()) {
+                deleteRejected(rejected);
+            }
+            return result;
+        }
+
+        private Optional<List<String>> decide(List<PrimaryIp> rejected, List<String> fresh) {
+            if (fresh.size() >= (refilling ? count : 1)) {
+                return Optional.of(fresh);
+            }
+            refilling = true;
+            // Claude: отклонённые считаются и по списку: после перезапуска бота подбор продолжается с ними
+            if (rejected.size() >= maxIpAttempts || created >= maxIpAttempts + count) {
+                if (fresh.isEmpty()) {
                     throw new IpPoolExhaustedException(rejected.size(), rejected);
                 }
-                // Claude: имя IP уникально в проекте, а попытки могут уложиться в одну секунду
-                PrimaryIp created = createSpare(attempt == 0 ? template.name() : template.name() + "-" + (attempt + 1), template);
-                if (blockedIps.contains(created.ip())) {
-                    log.warn("Hetzner выдал IP {}, от которого бот уже уходил, — держу его и прошу другой запасной", created.ip());
-                    return Optional.empty();
-                }
-                log.info("Подобран запасной IP {}", created.ip());
-                spare = Optional.of(created.ip());
+                log.warn("Hetzner {} раз выдал IP, от которых бот уже уходил, — заканчиваю подбор, запасных IP {} из {}",
+                        rejected.size(), fresh.size(), count);
+                return Optional.of(fresh);
             }
-        } catch (RuntimeException e) {
-            // Claude: при ошибке отклонённые тоже удаляются — иначе они копились бы и упёрлись в лимит IP проекта
-            rejected.forEach(ip -> deleteIp(ip.id(), ip.ip()));
-            throw e;
+            if (template == null) {
+                template = spareTemplate();
+            }
+            if (walk == null) {
+                walk = journal.startWalk("Подбор запасных IP");
+            }
+            PrimaryIp ip;
+            try {
+                // Claude: имя IP уникально в проекте, а попытки могут уложиться в одну секунду
+                ip = createSpare(created == 0 ? template.name() : template.name() + "-" + (created + 1), template);
+            } catch (HetznerApi.ApiException e) {
+                if (!LIMIT_EXCEEDED.equals(e.code())) {
+                    throw e;
+                }
+                if (fresh.isEmpty()) {
+                    throw new IpPoolExhaustedException(rejected, e);
+                }
+                log.warn("Hetzner упёрся в лимит IP проекта — заканчиваю подбор, запасных IP {} из {}", fresh.size(), count);
+                return Optional.of(fresh);
+            }
+            created++;
+            boolean blocked = blockedIps.contains(ip.ip());
+            walk.issued(ip.ip(), blocked, "запасной");
+            if (blocked) {
+                log.warn("Hetzner выдал IP {}, от которого бот уже уходил, — держу его и прошу другой запасной", ip.ip());
+            } else {
+                log.info("Подобран запасной IP {} ({} из {})", ip.ip(), fresh.size() + 1, count);
+            }
+            return Optional.empty();
         }
-        rejected.forEach(ip -> deleteIp(ip.id(), ip.ip()));
-        return spare;
+
+        private void deleteRejected(List<PrimaryIp> rejected) {
+            rejected.forEach(ip -> deleteIp(ip.id(), ip.ip(), "отклонён при подборе запасных IP"));
+        }
+
+        private void finish() {
+            if (walk != null) {
+                walk.finish();
+            }
+        }
+
     }
 
     private SpareTemplate spareTemplate() {
@@ -256,6 +328,7 @@ public class HetznerService {
     private Rotation createFreshIp(String serverName, boolean autoDelete, long oldIpId, String oldIp) {
         String baseName = serverName + "-ipv4-" + LocalDateTime.now().format(IP_NAME_SUFFIX);
         List<PrimaryIp> rejected = new ArrayList<>();
+        IpJournal.Walk walk = journal.startWalk("Смена IP");
         try {
             for (int attempt = 1; ; attempt++) {
                 // Claude: имя IP уникально в проекте, а попытки могут уложиться в одну секунду
@@ -263,9 +336,11 @@ public class HetznerService {
                 JsonNode created = create(name, Map.of("assignee_id", serverId, "auto_delete", autoDelete));
                 long id = created.path("id").asLong();
                 String ip = created.path("ip").asText();
+                boolean blocked = blockedIps.contains(ip);
+                walk.issued(ip, blocked, "привязан к серверу");
                 // Claude: привязывает IP само создание, здесь только проверка
                 require("Привязка нового IP", () -> Objects.equals(getServer().ipv4Id(), id), MissingNode::getInstance);
-                if (!blockedIps.contains(ip)) {
+                if (!blocked) {
                     log.info("Создан и привязан новый IP {}", ip);
                     return new Rotation(ip, rejected.stream().map(PrimaryIp::ip).toList(), false);
                 }
@@ -287,7 +362,8 @@ public class HetznerService {
             }
             throw e;
         } finally {
-            rejected.forEach(ip -> deleteIp(ip.id(), ip.ip()));
+            walk.finish();
+            rejected.forEach(ip -> deleteIp(ip.id(), ip.ip(), "отклонён при смене IP"));
         }
     }
 
@@ -319,7 +395,8 @@ public class HetznerService {
         return response.path("primary_ip");
     }
 
-    private void deleteIp(long id, String ip) {
+    // Claude: reason — для журнала IP: почему IP удалён
+    private void deleteIp(long id, String ip, String reason) {
         try {
             api.delete("primary_ips/" + id);
         } catch (RuntimeException e) {
@@ -331,6 +408,7 @@ public class HetznerService {
             }
         }
         log.info("IP {} удалён", ip);
+        journal.deleted(ip, reason);
     }
 
     // Claude: Hetzner привязывает IP только к выключенному серверу
@@ -424,13 +502,24 @@ public class HetznerService {
 
     }
 
-    /* Claude: Hetzner renewal.max-ip-attempts раз подряд выдал IP, от которых бот уже уходил. Сразу повторять
-       бесполезно: Hetzner сначала выдаёт все IP, которые проект уже держал, и после каждой смены их на один больше. */
+    /* Claude: Бот не дошёл до свежего IP: Hetzner renewal.max-ip-attempts раз подряд выдал IP, от которых бот уже
+       уходил, или упёрся в лимит IP проекта. Сразу повторять бесполезно: Hetzner сначала выдаёт IP, которые проект уже
+       держал, а повторный подбор, удалив их снова, только продлит им жизнь в резерве. */
     public static class IpPoolExhaustedException extends IllegalStateException {
 
         private IpPoolExhaustedException(int attempts, List<PrimaryIp> rejected) {
-            super("Hetzner %d раз подряд выдал IP, от которых бот уже уходил: %s"
-                    .formatted(attempts, String.join(", ", rejected.stream().map(PrimaryIp::ip).toList())));
+            super("Hetzner %d раз подряд выдал IP, от которых бот уже уходил: %s".formatted(attempts, ips(rejected)));
+        }
+
+        private IpPoolExhaustedException(List<PrimaryIp> rejected, HetznerApi.ApiException cause) {
+            super(rejected.isEmpty()
+                    ? "Hetzner не даёт создать запасной IP — упёрся в лимит IP проекта"
+                    : "Hetzner не даёт создать ещё IP — упёрся в лимит IP проекта, а все %d IP, которые он выдал до этого, бот уже покидал: %s"
+                            .formatted(rejected.size(), ips(rejected)), cause);
+        }
+
+        private static String ips(List<PrimaryIp> rejected) {
+            return String.join(", ", rejected.stream().map(PrimaryIp::ip).toList());
         }
 
     }

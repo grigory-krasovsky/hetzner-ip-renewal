@@ -30,6 +30,7 @@ public class IpMonitor {
     private final CascadeClient cascade;
     private final NtfyClient ntfy;
     private final SpareIpKeeper spare;
+    private final IpJournal journal;
     private final RenewalProperties properties;
     private final Target cascadeTarget;
     private final Target dnsTarget;
@@ -54,11 +55,12 @@ public class IpMonitor {
     private int deadNewIps;
 
     public IpMonitor(HetznerService hetzner, CascadeClient cascade, DuckDnsClient duckDns, NtfyClient ntfy,
-                     SpareIpKeeper spare, RenewalProperties properties) {
+                     SpareIpKeeper spare, IpJournal journal, RenewalProperties properties) {
         this.hetzner = hetzner;
         this.cascade = cascade;
         this.ntfy = ntfy;
         this.spare = spare;
+        this.journal = journal;
         this.properties = properties;
         this.cascadeTarget = new Target("Каскад", ip -> log.info("Каскад: {}", cascade.setTarget(ip)));
         this.dnsTarget = new Target("DuckDNS " + duckDns.domains(), duckDns::update);
@@ -247,9 +249,9 @@ public class IpMonitor {
     private void rotate(String oldIp, String reason) {
         log.warn("{} — меняю IP", reason);
         pendingIp = null;
-        String spareIp = spare.spareIp();
-        ntfy.send(Priority.HIGH, "Меняю IP", spareIp != null
-                ? "%s. Переключаю на запасной IP %s, сервер будет недоступен около минуты.".formatted(reason, spareIp)
+        int sparesBefore = spare.count();
+        ntfy.send(Priority.HIGH, "Меняю IP", sparesBefore > 0
+                ? reason + ". Переключаю на запасной IP, сервер будет недоступен около минуты."
                 : reason + ". Запасной IP не готов — сервер может быть недоступен несколько минут.");
         Rotation rotation;
         try {
@@ -265,7 +267,7 @@ public class IpMonitor {
                     Command.ROTATE, Command.STATUS);
             return;
         }
-        // Claude: запасной IP забран — подбор нового начнётся при следующем запуске SpareIpKeeper, VPN уже работает
+        // Claude: запасной IP забран — SpareIpKeeper при следующем запуске пересчитает запасные и, если их нет, подберёт новые
         spare.recheck();
         String newIp = rotation.ip();
         log.info("IP сервера сменён: {} → {}{}", oldIp, newIp, rotation.fromSpare() ? " (запасной)" : "");
@@ -284,9 +286,10 @@ public class IpMonitor {
                 verification = "\nЕсли он не ответит за %d мин, сменю снова.".formatted(properties.newIpTimeout().toMinutes());
             }
         }
-        ntfy.send(Priority.HIGH, "IP сменён", "%s → %s%s\nКаскад: %s\nDuckDNS: %s%s%s\nПодбираю новый запасной IP."
+        ntfy.send(Priority.HIGH, "IP сменён", "%s → %s%s\nКаскад: %s\nDuckDNS: %s%s%s\n%s"
                 .formatted(oldIp, newIp, rotation.fromSpare() ? " (запасной)" : "", cascadeState(newIp),
-                        dnsTarget.pointsTo(newIp) ? "обновлён" : "не обновлён", rejected, verification));
+                        dnsTarget.pointsTo(newIp) ? "обновлён" : "не обновлён", rejected, verification,
+                        spare.afterRotation(rotation.fromSpare(), sparesBefore)));
     }
 
     // Claude: на смену IP не влияет: если сервер доступен напрямую, а через каскад нет, сломан проброс на VPS
@@ -331,7 +334,8 @@ public class IpMonitor {
         if (pendingIp != null) {
             lines.add("Новый IP %s ещё не ответил, если не ответит до %s — сменю снова".formatted(pendingIp, TIME.format(pendingIpDeadline)));
         }
-        lines.add("Запасной IP: " + spare.state());
+        lines.add("Запасные IP: " + spare.state());
+        lines.add("Резерв Hetzner: " + journal.estimate());
         lines.add("Последняя смена IP: " + (lastRotation == null ? "с запуска бота не было" : lastRotation));
         return String.join("\n", lines);
     }

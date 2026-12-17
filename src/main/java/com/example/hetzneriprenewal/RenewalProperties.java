@@ -16,6 +16,7 @@ public record RenewalProperties(
         Duration blockedIpRetention,
         int maxIpAttempts,
         Duration spareRetryInterval,
+        Duration spareExhaustedRetryInterval,
         Duration newIpTimeout,
         int newIpRetries
 ) {

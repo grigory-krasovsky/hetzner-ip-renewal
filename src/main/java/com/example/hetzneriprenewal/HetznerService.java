@@ -190,8 +190,7 @@ public class HetznerService {
             if (spare.isEmpty()) {
                 // Claude: отклонённые считаются и по списку: после перезапуска бота подбор продолжается с ними
                 if (attempt >= maxIpAttempts || rejected.size() >= maxIpAttempts) {
-                    throw new IllegalStateException("Hetzner %d раз подряд выдал IP, от которых бот уже уходил: %s"
-                            .formatted(rejected.size(), String.join(", ", rejected.stream().map(PrimaryIp::ip).toList())));
+                    throw new IpPoolExhaustedException(rejected.size(), rejected);
                 }
                 // Claude: имя IP уникально в проекте, а попытки могут уложиться в одну секунду
                 PrimaryIp created = createSpare(attempt == 0 ? template.name() : template.name() + "-" + (attempt + 1), template);
@@ -276,8 +275,7 @@ public class HetznerService {
                 // Claude: в список только после отвязки — привязанный IP удалился бы вместе с привязкой, и сервер остался бы без IP
                 rejected.add(new PrimaryIp(id, ip));
                 if (attempt >= maxIpAttempts) {
-                    throw new IllegalStateException("Hetzner %d раз подряд выдал IP, от которых бот уже уходил: %s"
-                            .formatted(attempt, String.join(", ", rejected.stream().map(PrimaryIp::ip).toList())));
+                    throw new IpPoolExhaustedException(attempt, rejected);
                 }
             }
         } catch (RuntimeException e) {
@@ -423,6 +421,17 @@ public class HetznerService {
     /* Claude: rejectedIps — IP, которые Hetzner выдал во время смены, но они уже были заблокированы;
        fromSpare — привязан запасной IP, подобранный заранее */
     public record Rotation(String ip, List<String> rejectedIps, boolean fromSpare) {
+
+    }
+
+    /* Claude: Hetzner renewal.max-ip-attempts раз подряд выдал IP, от которых бот уже уходил. Сразу повторять
+       бесполезно: Hetzner сначала выдаёт все IP, которые проект уже держал, и после каждой смены их на один больше. */
+    public static class IpPoolExhaustedException extends IllegalStateException {
+
+        private IpPoolExhaustedException(int attempts, List<PrimaryIp> rejected) {
+            super("Hetzner %d раз подряд выдал IP, от которых бот уже уходил: %s"
+                    .formatted(attempts, String.join(", ", rejected.stream().map(PrimaryIp::ip).toList())));
+        }
 
     }
 

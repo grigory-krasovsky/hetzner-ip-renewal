@@ -25,6 +25,8 @@ public class SpareIpKeeper {
     private volatile boolean picking;
     private volatile String failure;
     private volatile Instant retryAt;
+    // Claude: подбор упёрся в renewal.max-ip-attempts, и удачного подбора с тех пор не было
+    private volatile boolean poolExhausted;
     /* Claude: Растёт при каждой смене IP. Если смена прошла, пока шёл подбор, его результат не запоминается:
        смена могла забрать этот IP, и следующий запуск проверит заново. */
     private long generation;
@@ -50,14 +52,30 @@ public class SpareIpKeeper {
         try {
             ip = hetzner.ensureSpare();
         } catch (RuntimeException e) {
-            log.error("Не удалось подобрать запасной IP", e);
+            boolean exhausted = e instanceof HetznerService.IpPoolExhaustedException;
+            Instant retry = Instant.now().plus(exhausted ? properties.spareExhaustedRetryInterval() : properties.spareRetryInterval());
             failure = e.getMessage();
-            retryAt = Instant.now().plus(properties.spareRetryInterval());
-            if (!failureNotified) {
-                failureNotified = true;
-                ntfy.send(Priority.DEFAULT, "Нет запасного IP",
-                        "%s\nVPN это не мешает, но если IP заблокируют, смена займёт несколько минут вместо одной. Повторю около %s."
-                                .formatted(e.getMessage(), IpMonitor.TIME.format(retryAt)));
+            retryAt = retry;
+            if (exhausted) {
+                log.error("Не удалось подобрать запасной IP: {} — повторю около {}", e.getMessage(), IpMonitor.TIME.format(retry));
+            } else {
+                log.error("Не удалось подобрать запасной IP", e);
+            }
+            // Claude: о том, что Hetzner выдаёт только заблокированные IP, бот сообщает и после сбоя другого рода: повтор теперь нескоро
+            boolean notify = exhausted ? !poolExhausted : !failureNotified;
+            failureNotified = true;
+            if (exhausted) {
+                poolExhausted = true;
+            }
+            if (notify) {
+                ntfy.send(Priority.DEFAULT, "Нет запасного IP", exhausted
+                        ? ("%s\nVPN это не мешает, но если IP заблокируют, сменить его, скорее всего, тоже не получится: смена "
+                                + "запрашивает IP так же. Каждая попытка подбора создаёт и удаляет %d IP, поэтому повторю только около %s. "
+                                + "Помогут больший renewal.max-ip-attempts или чистка blocked-ips.txt от IP, которые на самом деле "
+                                + "не заблокированы, — после правки перезапустите бота.")
+                                .formatted(e.getMessage(), properties.maxIpAttempts(), IpMonitor.TIME.format(retry))
+                        : "%s\nVPN это не мешает, но если IP заблокируют, смена займёт несколько минут вместо одной. Повторю около %s."
+                                .formatted(e.getMessage(), IpMonitor.TIME.format(retry)));
             }
             return;
         } finally {
@@ -65,6 +83,7 @@ public class SpareIpKeeper {
         }
         failure = null;
         retryAt = null;
+        poolExhausted = false;
         synchronized (this) {
             if (generation != startedGeneration) {
                 return;
@@ -78,11 +97,14 @@ public class SpareIpKeeper {
         }
     }
 
-    // Claude: вызывается после каждой смены IP, удачной или нет: она могла забрать запасной
+    /* Claude: Вызывается после каждой смены IP, удачной или нет: она могла забрать запасной. Если подбор упёрся
+       в renewal.max-ip-attempts, срок повтора остаётся: смена этого не исправит, а добавит к выданным IP ещё и старый. */
     public synchronized void recheck() {
         generation++;
         spareIp = null;
-        retryAt = null;
+        if (!poolExhausted) {
+            retryAt = null;
+        }
     }
 
     // Claude: null — запасной IP не подобран или ещё не проверен
